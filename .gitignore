@@ -1,0 +1,47 @@
+# API 키 및 인증 파일
+api.txt
+*.key
+config/secrets.yaml
+config/secrets.*.yaml
+client_secrets*.json
+token*.json
+service_account*.json
+credentials*.json
+.env
+.env.*
+
+# 생성된 영상 및 로그 (용량 큼)
+output/
+logs/
+content/questions/
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+.eggs/
+.venv/
+venv/
+env/
+
+# 임시 파일
+*.tmp
+*.temp
+/tmp/
+frames_tmp/
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
