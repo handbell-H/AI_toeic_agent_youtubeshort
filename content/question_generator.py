@@ -5,11 +5,24 @@ Claude API → 구조화된 문제 JSON 반환
 
 import json
 import re
+import time
+from collections import Counter
 import anthropic
 from datetime import date
 from pathlib import Path
 
 ROOT = Path(__file__).parent.parent
+
+_STOP_WORDS = {
+    "the", "a", "an", "is", "was", "are", "were", "be", "been", "has", "have",
+    "had", "will", "would", "can", "could", "should", "may", "might", "do",
+    "does", "did", "of", "in", "on", "at", "to", "for", "with", "by", "from",
+    "that", "which", "and", "or", "but", "not", "no", "it", "its", "this",
+    "these", "their", "our", "we", "he", "she", "they", "all", "as", "if",
+    "so", "than", "more", "most", "very", "new", "next", "after", "before",
+    "during", "since", "per", "each", "also", "please", "mr", "ms", "your",
+    "been", "both", "such", "into", "just", "about", "when", "while",
+}
 
 DIFFICULTY_MAP = {
     "easy":   "600~700점 수준, 기본 문법 1가지만 테스트",
@@ -38,27 +51,62 @@ SYSTEM_PROMPT = """당신은 20년 경력의 토익 전문 강사입니다.
 }"""
 
 
-def generate_question(category: str, difficulty: str, exclude_sentences: list[str] | None = None) -> dict:
+def generate_question(
+    category: str,
+    difficulty: str,
+    exclude_sentences: list[str] | None = None,
+    exclude_vocab: list[str] | None = None,
+    exclude_choice_words: list[str] | None = None,
+    trend_context: str = "",
+    pattern_context: str = "",
+    feedback: str = "",
+) -> dict:
     client = anthropic.Anthropic()
 
     exclude_note = ""
     if exclude_sentences:
         samples = exclude_sentences[-5:]
-        exclude_note = "\n\n이미 출제된 문장(중복 금지):\n" + "\n".join(f"- {s}" for s in samples)
+        exclude_note = "\n\n출제 금지 문장:\n" + "\n".join(f"- {s}" for s in samples)
+
+    vocab_note = ""
+    if exclude_vocab:
+        vocab_note = "\n\n사용 금지 어휘 (문장에 반복 사용됨):\n" + ", ".join(exclude_vocab)
+
+    choice_note = ""
+    if exclude_choice_words:
+        choice_note = "\n\n보기(A/B/C/D)에 사용 금지 단어 (최근 반복 출제됨 — 반드시 다른 표현으로):\n" + ", ".join(exclude_choice_words)
+
+    trend_note = f"\n\n{trend_context}" if trend_context else ""
+    pattern_note = f"\n\n{pattern_context}" if pattern_context else ""
+    feedback_note = f"\n\n[이전 검토 피드백 — 반드시 반영]\n{feedback}" if feedback else ""
 
     user_prompt = (
         f"카테고리: {category}\n"
         f"난이도: {difficulty} ({DIFFICULTY_MAP[difficulty]})\n"
         f"오늘 날짜: {date.today().isoformat()}"
         + exclude_note
+        + vocab_note
+        + choice_note
+        + trend_note
+        + pattern_note
+        + feedback_note
     )
 
-    message = client.messages.create(
-        model="claude-opus-4-5",
-        max_tokens=1024,
-        system=SYSTEM_PROMPT,
-        messages=[{"role": "user", "content": user_prompt}],
-    )
+    for attempt in range(3):
+        try:
+            message = client.messages.create(
+                model="claude-haiku-4-5-20251001",
+                max_tokens=1024,
+                system=SYSTEM_PROMPT,
+                messages=[{"role": "user", "content": user_prompt}],
+            )
+            break
+        except anthropic.RateLimitError:
+            if attempt == 2:
+                raise
+            wait = 60
+            print(f"\n    [대기] Rate limit — {wait}초 후 재시도...", end=" ", flush=True)
+            time.sleep(wait)
 
     raw = message.content[0].text.strip()
     raw = re.sub(r"^```json\s*|^```\s*|```$", "", raw, flags=re.MULTILINE).strip()
@@ -81,19 +129,82 @@ def save_question(question: dict, output_dir: Path | None = None) -> Path:
 
 
 def load_recent_sentences(n: int = 30) -> list[str]:
-    questions_dir = ROOT / "content" / "questions"
-    if not questions_dir.exists():
+    log_dir = ROOT / "logs"
+    if not log_dir.exists():
         return []
 
-    files = sorted(questions_dir.glob("*.json"), reverse=True)[:n]
+    files = sorted(log_dir.glob("*.json"), reverse=True)[:n]
     sentences = []
     for f in files:
         try:
-            data = json.loads(f.read_text())
-            sentences.append(data["sentence"])
+            data = json.loads(f.read_text(encoding="utf-8"))
+            items = data if isinstance(data, list) else [data]
+            for q in items:
+                if s := q.get("sentence"):
+                    sentences.append(s)
+        except Exception:
+            try:
+                data = json.loads(f.read_text(encoding="cp949"))
+                items = data if isinstance(data, list) else [data]
+                for q in items:
+                    if s := q.get("sentence"):
+                        sentences.append(s)
+            except Exception:
+                continue
+    return sentences[-n:]
+
+
+def load_frequent_vocab(top_n: int = 20) -> list[str]:
+    """최근 로그에서 자주 쓰인 어휘 추출 (문장 기준, 중복 방지용)"""
+    log_dir = ROOT / "logs"
+    if not log_dir.exists():
+        return []
+
+    words: list[str] = []
+    for f in sorted(log_dir.glob("*.json"), reverse=True)[:14]:  # 최근 2주
+        try:
+            try:
+                data = json.loads(f.read_text(encoding="utf-8"))
+            except Exception:
+                data = json.loads(f.read_text(encoding="cp949"))
+            items = data if isinstance(data, list) else [data]
+            for q in items:
+                text = q.get("sentence", "")
+                words.extend(re.findall(r"[a-zA-Z']{4,}", text.lower()))
         except Exception:
             continue
-    return sentences
+
+    counts = Counter(w for w in words if w not in _STOP_WORDS)
+    return [w for w, c in counts.most_common(top_n) if c >= 2]
+
+
+def load_used_choice_words(top_n: int = 30) -> list[str]:
+    """최근 로그에서 보기(A/B/C/D)로 쓰인 단어 추출 — 보기 중복 방지용"""
+    log_dir = ROOT / "logs"
+    if not log_dir.exists():
+        return []
+
+    words: list[str] = []
+    for f in sorted(log_dir.glob("*.json"), reverse=True)[:14]:  # 최근 2주
+        try:
+            try:
+                data = json.loads(f.read_text(encoding="utf-8"))
+            except Exception:
+                data = json.loads(f.read_text(encoding="cp949"))
+            items = data if isinstance(data, list) else [data]
+            for q in items:
+                for v in q.get("choices", {}).values():
+                    # 보기는 단어 1~3개 수준 — 전체 표현 그대로 수집
+                    stripped = v.strip().lower()
+                    if stripped:
+                        words.append(stripped)
+                    # 개별 단어도 추출 (복합 보기 대비)
+                    words.extend(re.findall(r"[a-zA-Z']{4,}", stripped))
+        except Exception:
+            continue
+
+    counts = Counter(w for w in words if w not in _STOP_WORDS)
+    return [w for w, c in counts.most_common(top_n) if c >= 2]
 
 
 if __name__ == "__main__":

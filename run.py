@@ -2,6 +2,7 @@
 run.py — 토익 Part 5 숏폼 영상 생성 파이프라인
 
 사용법:
+  python run.py --count 3        # 3개 만들때
   python run.py                  # 오늘 날짜 영상 생성
   python run.py --date 20260323  # 특정 날짜로 생성
   python run.py --dry-run        # API 호출 없이 더미 문제로 테스트
@@ -11,16 +12,20 @@ import argparse
 import json
 import os
 import sys
-import random
+import time
 from datetime import date, datetime
 from pathlib import Path
 
-import yaml
+if sys.platform == "win32":
+    sys.stdout.reconfigure(encoding="utf-8")
 
 ROOT = Path(__file__).parent
 sys.path.insert(0, str(ROOT))
 
-from content.question_generator import generate_question, load_recent_sentences
+from content.question_generator import generate_question, load_recent_sentences, load_frequent_vocab, load_used_choice_words
+from content.pattern_analyzer import recommend_categories, summary_for_prompt
+from content.question_reviewer import review_question
+from content.trend_fetcher import is_stale, fetch_trends, save_trends, load_trends, format_trend_context
 from video.composer import build_video
 
 OUTPUT_DIR = ROOT / "output"
@@ -73,35 +78,76 @@ DUMMY_QUESTIONS = [
 ]
 
 
-def load_settings() -> dict:
-    path = ROOT / "config" / "settings.yaml"
-    return yaml.safe_load(path.read_text(encoding="utf-8"))
-
-
 def check_api_key():
     key = os.environ.get("ANTHROPIC_API_KEY", "")
     if not key or not key.startswith("sk-"):
-        print("❌ ANTHROPIC_API_KEY 환경변수가 없거나 올바르지 않아요.")
+        print("[오류] ANTHROPIC_API_KEY 환경변수가 없거나 올바르지 않아요.")
         print("   export ANTHROPIC_API_KEY='sk-ant-...'")
         sys.exit(1)
 
 
-def generate_three_questions(settings: dict) -> list[dict]:
-    """하/중/상 문제 3개를 순서대로 생성"""
-    categories  = settings["content"]["grammar_categories"]
+def _refresh_trends_if_needed() -> str:
+    """트렌드 파일이 7일 이상 지났으면 갱신, 항상 context 문자열 반환"""
+    if is_stale(days=7):
+        print("  트렌드 갱신 중 (웹 검색)...", end=" ", flush=True)
+        try:
+            trends = fetch_trends()
+            save_trends(trends)
+            print("OK")
+        except Exception as e:
+            print(f"[경고] 트렌드 갱신 실패 ({e}), 기존 파일 사용")
+    return format_trend_context(load_trends())
+
+
+def generate_three_questions(trend_context: str = "") -> list[dict]:
+    """하/중/상 문제 3개를 순서대로 생성 (패턴 분석 + 검토 포함)"""
     difficulties = ["easy", "medium", "hard"]
 
-    recent_sentences = load_recent_sentences(30)
-    questions = []
+    # 1. 최근 출제 패턴 분석 → 카테고리 추천
+    recommended = recommend_categories(difficulties)
+    pattern_context = summary_for_prompt(days=14)
 
+    # 3. 최근 문장 목록 + 자주 쓰인 어휘 + 보기 단어 (중복 방지용)
+    recent_sentences = load_recent_sentences(30)
+    frequent_vocab = load_frequent_vocab(top_n=20)
+    used_choice_words = load_used_choice_words(top_n=30)
+    if frequent_vocab:
+        print(f"  반복 어휘 차단: {', '.join(frequent_vocab[:10])}{'...' if len(frequent_vocab) > 10 else ''}")
+    if used_choice_words:
+        print(f"  반복 보기 차단: {', '.join(used_choice_words[:10])}{'...' if len(used_choice_words) > 10 else ''}")
+    recent_questions: list[dict] = []  # 검토 에이전트용
+
+    questions = []
     for difficulty in difficulties:
-        category = random.choice(categories)
+        category = recommended[difficulty]
         level_kr = LEVEL_MAP[difficulty]
         print(f"  생성 중: {level_kr} ({category}) ...", end=" ", flush=True)
 
-        raw = generate_question(category, difficulty, exclude_sentences=recent_sentences)
+        feedback = ""
+        raw = {}
+        for attempt in range(2):  # 최초 1회 + 재시도 1회
+            raw = generate_question(
+                category,
+                difficulty,
+                exclude_sentences=recent_sentences,
+                exclude_vocab=frequent_vocab,
+                exclude_choice_words=used_choice_words,
+                trend_context=trend_context,
+                pattern_context=pattern_context,
+                feedback=feedback,
+            )
 
-        # 렌더러가 쓰는 필드로 정규화
+            review = review_question(raw, difficulty, recent_questions)
+            if review["pass"]:
+                break
+
+            issues = ", ".join(review["issues"])
+            feedback = review["suggestions"]
+            print(f"\n    [재생성 {attempt + 1}/3] {issues}", end=" ", flush=True)
+        else:
+            # 3회 모두 실패해도 마지막 생성 결과 사용
+            print("\n    [경고] 3회 검토 실패, 마지막 결과 사용", end=" ", flush=True)
+
         q = {
             "sentence":          raw.get("sentence", ""),
             "choices":           raw.get("choices", {}),
@@ -114,7 +160,9 @@ def generate_three_questions(settings: dict) -> list[dict]:
         }
         questions.append(q)
         recent_sentences.append(q["sentence"])
-        print("✅")
+        recent_questions.append(q)
+        print("OK")
+        time.sleep(10)  # rate limit 방지
 
     return questions
 
@@ -122,11 +170,11 @@ def generate_three_questions(settings: dict) -> list[dict]:
 def save_questions_log(questions: list[dict], date_str: str):
     LOG_DIR.mkdir(exist_ok=True)
     path = LOG_DIR / f"{date_str}.json"
-    path.write_text(json.dumps(questions, ensure_ascii=False, indent=2))
+    path.write_text(json.dumps(questions, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"  문제 로그 저장: {path.name}")
 
 
-def main():
+def main(trend_context: str = ""):
     parser = argparse.ArgumentParser()
     parser.add_argument("--date",    default=None, help="날짜 (YYYYMMDD). 기본값: 오늘")
     parser.add_argument("--dry-run", action="store_true", help="API 호출 없이 더미 문제로 테스트")
@@ -144,36 +192,39 @@ def main():
     print(f"  출력: {output_path}")
     print(f"{'='*50}\n")
 
-    # 이미 오늘 영상이 있으면 스킵
-
-    settings = load_settings()
-
     # 문제 생성
     if args.dry_run:
-        print("🧪 dry-run 모드: 더미 문제 사용\n")
+        print("[dry-run] 더미 문제 사용\n")
         questions = DUMMY_QUESTIONS
     else:
-        check_api_key()
-        print("📝 문제 생성 중...\n")
-        questions = generate_three_questions(settings)
+        print("[생성] 문제 생성 중...\n")
+        questions = generate_three_questions(trend_context=trend_context)
         save_questions_log(questions, date_str)
 
     # 영상 합성
-    print("\n🎬 영상 합성 중...\n")
+    print("\n[합성] 영상 합성 중...\n")
     build_video(questions, str(output_path))
 
-    print(f"\n✅ 완료!")
+    print(f"\n완료!")
     print(f"   파일: {output_path}")
     print(f"   크기: {output_path.stat().st_size / 1024:.0f} KB")
-    print(f"\n유튜브에 직접 업로드하세요 🚀")
+    print(f"\n유튜브에 직접 업로드하세요!")
 
 
 if __name__ == "__main__":
     args_pre = argparse.ArgumentParser(add_help=False)
     args_pre.add_argument("--count", default=1, type=int)
+    args_pre.add_argument("--dry-run", action="store_true")
     pre, _ = args_pre.parse_known_args()
+
+    # 트렌드는 전체 세션에서 1번만 조회
+    _trend_context = ""
+    if not pre.dry_run:
+        check_api_key()
+        _trend_context = _refresh_trends_if_needed()
+
     for i in range(pre.count):
         if pre.count > 1:
             print(f"\n{'='*50}")
             print(f"  {i+1}/{pre.count}번째 영상")
-        main()
+        main(trend_context=_trend_context)
